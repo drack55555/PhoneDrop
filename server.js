@@ -6,6 +6,8 @@ const fsp = fs.promises;
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
 let QRCode = null;
@@ -19,6 +21,37 @@ const APP_DIR = __dirname;
 const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const CONFIG_PATH = path.join(APP_DIR, 'config.json');
 
+// Precompute CRC32 lookup table for streaming ZIP downloads
+const CRC_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let j = 0; j < 8; j++) {
+    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  CRC_TABLE[i] = c >>> 0;
+}
+
+function crc32Update(crc, buf) {
+  let c = crc >>> 0;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return c >>> 0;
+}
+
+function toDosDateTime(date) {
+  const year = Math.max(1980, date.getFullYear());
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const seconds = Math.floor(date.getSeconds() / 2);
+  return {
+    dosTime: (hours << 11) | (minutes << 5) | seconds,
+    dosDate: ((year - 1980) << 9) | (month << 5) | day,
+  };
+}
+
 // Load config.json with safe defaults
 function loadConfig() {
   const defaults = {
@@ -26,6 +59,8 @@ function loadConfig() {
     sharedDir: './files',
     pin: '',
     allowUpload: true,
+    allowRename: false,
+    allowDelete: false,
     maxUploadGB: 20,
   };
   let fileConfig = {};
@@ -50,6 +85,10 @@ function loadConfig() {
       merged.sharedDir = args[++i];
     } else if (a === '--no-upload') {
       merged.allowUpload = false;
+    } else if (a === '--allow-delete') {
+      merged.allowDelete = true;
+    } else if (a === '--allow-rename') {
+      merged.allowRename = true;
     } else if (!a.startsWith('-')) {
       merged.sharedDir = a;
     }
@@ -62,6 +101,8 @@ function loadConfig() {
   merged.port = Number.isInteger(merged.port) && merged.port > 0 && merged.port < 65536 ? merged.port : 3000;
   merged.pin = String(merged.pin || '').trim();
   merged.allowUpload = Boolean(merged.allowUpload);
+  merged.allowRename = Boolean(merged.allowRename);
+  merged.allowDelete = Boolean(merged.allowDelete);
   merged.maxUploadBytes = Math.max(1, Number(merged.maxUploadGB) || 20) * 1024 * 1024 * 1024;
   return merged;
 }
@@ -111,7 +152,7 @@ const MIME_TYPES = {
   '.ogg': 'audio/ogg',
   '.opus': 'audio/opus',
   '.wma': 'audio/x-ms-wma',
-  // Docs
+  // Docs / Text
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/plain; charset=utf-8',
@@ -119,6 +160,9 @@ const MIME_TYPES = {
   '.csv': 'text/csv; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
+  '.yml': 'text/plain; charset=utf-8',
+  '.yaml': 'text/plain; charset=utf-8',
+  '.ini': 'text/plain; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -145,8 +189,10 @@ const EXT_CATEGORIES = {
   video: new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi', '.wmv', '.flv', '.3gp', '.ts', '.ogv']),
   image: new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif', '.avif', '.bmp', '.svg', '.ico', '.tiff']),
   audio: new Set(['.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.opus', '.wma']),
-  doc: new Set(['.pdf', '.txt', '.md', '.log', '.csv', '.json', '.xml', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.epub', '.rtf', '.pages', '.numbers', '.key']),
+  doc: new Set(['.pdf', '.txt', '.md', '.log', '.csv', '.json', '.xml', '.yml', '.yaml', '.ini', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.epub', '.rtf', '.pages', '.numbers', '.key']),
 };
+
+const TEXT_PREVIEW_EXTS = new Set(['.txt', '.md', '.log', '.csv', '.json', '.xml', '.yml', '.yaml', '.ini']);
 
 function getCategory(ext) {
   const lower = ext.toLowerCase();
@@ -169,6 +215,21 @@ function isHiddenName(name) {
 function isLoopback(req) {
   const addr = req.socket.remoteAddress || '';
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function getDiskSpace() {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const s = fs.statfsSync(ROOT_REAL);
+      return {
+        freeBytes: Number(s.bavail) * Number(s.bsize),
+        totalBytes: Number(s.blocks) * Number(s.bsize),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 function getLanIPs() {
@@ -209,6 +270,12 @@ function getLanUrls() {
     ip: c.address,
     url: `http://${c.address}:${config.port}`,
   }));
+}
+
+function getMdnsUrl() {
+  const host = os.hostname();
+  if (!host || /[^a-zA-Z0-9-]/.test(host)) return null;
+  return `http://${host.toLowerCase()}.local:${config.port}`;
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
@@ -265,7 +332,6 @@ function isInsideRoot(targetPath) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-// Safely resolve a relative POSIX path inside ROOT_REAL
 function resolveSafePath(relInput, { mustExist = true, verifyReal = true } = {}) {
   if (typeof relInput !== 'string' || relInput.includes('\0')) {
     return null;
@@ -297,7 +363,6 @@ function toPosixRelative(absPath) {
 }
 
 function buildContentDisposition(type, filename) {
-  // RFC 5987 safe header value preserving Unicode & spaces for iOS Safari
   const fallback = filename
     .replace(/[\r\n"]/g, '_')
     .replace(/[^\x20-\x7E]/g, '_')
@@ -309,12 +374,11 @@ function buildContentDisposition(type, filename) {
   return `${type}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-function sanitizeUploadFilename(raw) {
+function sanitizeName(raw, fallbackPrefix = 'item') {
   let name = path.basename(String(raw || '').replace(/\\/g, '/')).trim();
-  // Remove control chars and Windows reserved characters
   name = name.replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '_').replace(/[. ]+$/, '');
-  if (!name || isHiddenName(name)) {
-    name = `upload_${Date.now()}`;
+  if (!name || isHiddenName(name) || name === '.' || name === '..') {
+    name = `${fallbackPrefix}_${Date.now()}`;
   }
   const base = path.basename(name, path.extname(name)).toUpperCase();
   const reserved = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/;
@@ -340,9 +404,72 @@ async function getUniqueFilePath(dirAbs, filename) {
   }
 }
 
+async function countVisibleEntries(dirAbs) {
+  try {
+    const entries = await fsp.readdir(dirAbs);
+    let count = 0;
+    for (const name of entries) {
+      if (!isHiddenName(name)) count++;
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+// ---------- Server-Sent Events (Live Folder Sync) ----------
+const sseClients = new Set();
+let watchTimer = null;
+
+function broadcastChange(reason = 'change') {
+  const payload = `event: change\ndata: ${JSON.stringify({ reason, ts: Date.now() })}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function scheduleBroadcast(reason) {
+  clearTimeout(watchTimer);
+  watchTimer = setTimeout(() => broadcastChange(reason), 350);
+}
+
+let fsWatcher = null;
+function startFolderWatcher() {
+  try {
+    fsWatcher = fs.watch(ROOT_REAL, { recursive: true }, (_eventType, filename) => {
+      if (filename) {
+        const base = path.basename(filename.toString());
+        if (base.startsWith('.uploading-') || isHiddenName(base)) return;
+      }
+      scheduleBroadcast('fs');
+    });
+    fsWatcher.on('error', () => {
+      // Non-fatal; manual refresh still works
+    });
+  } catch {
+    // Some filesystems do not support recursive watch
+  }
+}
+
+setInterval(() => {
+  for (const res of sseClients) {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}, 25_000).unref();
+
+// ---------- Directory Listing ----------
 async function listDirectory(dirAbs, { search = '', typeFilter = 'all', sort = 'newest' }) {
   const items = [];
-  const stats = { totalFiles: 0, totalFolders: 0, totalSize: 0, videos: 0, images: 0, audio: 0, docs: 0, other: 0 };
+  const counts = { all: 0, video: 0, image: 0, audio: 0, doc: 0, other: 0 };
+  const stats = { totalFiles: 0, totalFolders: 0, totalSize: 0 };
   const q = search.trim().toLowerCase();
   const maxEntries = 5000;
 
@@ -377,25 +504,15 @@ async function listDirectory(dirAbs, { search = '', typeFilter = 'all', sort = '
       const relPath = toPosixRelative(entry.fullPath);
 
       if (entry.isDir) {
-        if (!q && typeFilter === 'all') {
+        if ((!q && typeFilter === 'all') || (q && entry.name.toLowerCase().includes(q) && typeFilter === 'all')) {
           stats.totalFolders++;
+          const itemCount = await countVisibleEntries(entry.fullPath);
           items.push({
             name: entry.name,
             path: relPath,
             isDir: true,
             size: 0,
-            mtime: entry.st.mtimeMs,
-            category: 'folder',
-            ext: '',
-            mime: '',
-          });
-        } else if (q && entry.name.toLowerCase().includes(q) && typeFilter === 'all') {
-          stats.totalFolders++;
-          items.push({
-            name: entry.name,
-            path: relPath,
-            isDir: true,
-            size: 0,
+            itemCount,
             mtime: entry.st.mtimeMs,
             category: 'folder',
             ext: '',
@@ -410,17 +527,17 @@ async function listDirectory(dirAbs, { search = '', typeFilter = 'all', sort = '
 
       const ext = path.extname(entry.name).toLowerCase();
       const category = getCategory(ext);
+      const matchesQuery = !q || entry.name.toLowerCase().includes(q) || relPath.toLowerCase().includes(q);
 
-      stats.totalFiles++;
-      stats.totalSize += entry.st.size;
-      if (category === 'video') stats.videos++;
-      else if (category === 'image') stats.images++;
-      else if (category === 'audio') stats.audio++;
-      else if (category === 'doc') stats.docs++;
-      else stats.other++;
+      if (matchesQuery) {
+        counts.all++;
+        if (counts[category] !== undefined) counts[category]++;
+        stats.totalFiles++;
+        stats.totalSize += entry.st.size;
+      }
 
       if (typeFilter !== 'all' && category !== typeFilter) continue;
-      if (q && !entry.name.toLowerCase().includes(q) && !relPath.toLowerCase().includes(q)) continue;
+      if (!matchesQuery) continue;
 
       items.push({
         name: entry.name,
@@ -431,29 +548,38 @@ async function listDirectory(dirAbs, { search = '', typeFilter = 'all', sort = '
         category,
         ext,
         mime: getMimeType(ext),
+        textPreview: TEXT_PREVIEW_EXTS.has(ext) && entry.st.size <= 512 * 1024,
       });
     }
   }
 
-  // Recursive when searching or filtering by category so users instantly find all videos across subfolders
+  // Always scan recursively when searching or filtering by category; otherwise current folder only
   const isRecursive = Boolean(q) || typeFilter !== 'all';
   await scan(dirAbs, isRecursive, 0);
 
+  const cmpName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
   items.sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-    if (sort === 'name') {
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    switch (sort) {
+      case 'oldest':
+        return a.mtime - b.mtime || cmpName(a, b);
+      case 'name':
+        return cmpName(a, b);
+      case 'name-desc':
+        return cmpName(b, a);
+      case 'size':
+        return b.size - a.size || cmpName(a, b);
+      case 'size-asc':
+        return a.size - b.size || cmpName(a, b);
+      default: // newest
+        return b.mtime - a.mtime || cmpName(a, b);
     }
-    if (sort === 'size') {
-      return b.size - a.size || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    }
-    // default: newest
-    return b.mtime - a.mtime || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
   });
 
-  return { items, stats, truncated: items.length >= maxEntries };
+  return { items, stats, counts, truncated: items.length >= maxEntries };
 }
 
+// ---------- Range Streaming ----------
 function parseRangeHeader(rangeHeader, fileSize) {
   if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null;
   const spec = rangeHeader.slice(6).split(',')[0].trim();
@@ -466,7 +592,6 @@ function parseRangeHeader(rangeHeader, fileSize) {
   let start;
   let end;
   if (startStr === '') {
-    // Suffix range: bytes=-500
     const suffix = Number(endStr);
     if (!Number.isInteger(suffix) || suffix <= 0) return 'invalid';
     start = Math.max(0, fileSize - suffix);
@@ -529,7 +654,6 @@ async function serveMediaFile(req, res, encodedRelPath, asDownload) {
     return;
   }
 
-  // Handle empty files cleanly
   if (st.size === 0) {
     res.writeHead(200, { ...commonHeaders, 'Content-Length': 0 });
     res.end();
@@ -567,9 +691,7 @@ async function serveMediaFile(req, res, encodedRelPath, asDownload) {
 
   const stream = fs.createReadStream(resolved.absPath, { start, end });
   stream.on('error', () => {
-    if (!res.headersSent) {
-      res.writeHead(500);
-    }
+    if (!res.headersSent) res.writeHead(500);
     res.end();
   });
   req.on('close', () => {
@@ -578,6 +700,266 @@ async function serveMediaFile(req, res, encodedRelPath, asDownload) {
   stream.pipe(res);
 }
 
+// ---------- Safe Text Preview ----------
+async function serveTextPreview(req, res, encodedRelPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(encodedRelPath);
+  } catch {
+    return sendJson(res, 400, { error: 'Invalid URL encoding' });
+  }
+  const resolved = resolveSafePath(decoded, { mustExist: true, verifyReal: true });
+  if (!resolved) return sendJson(res, 404, { error: 'File not found' });
+
+  let st;
+  try {
+    st = await fsp.stat(resolved.absPath);
+  } catch {
+    return sendJson(res, 404, { error: 'File not found' });
+  }
+  if (!st.isFile()) return sendJson(res, 400, { error: 'Not a file' });
+
+  const ext = path.extname(resolved.absPath).toLowerCase();
+  if (!TEXT_PREVIEW_EXTS.has(ext)) {
+    return sendJson(res, 415, { error: 'Preview not available for this file type' });
+  }
+  const MAX_BYTES = 512 * 1024;
+  if (st.size > MAX_BYTES) {
+    return sendJson(res, 413, { error: 'File is too large for inline text preview (> 512 KB)' });
+  }
+
+  const content = await fsp.readFile(resolved.absPath, 'utf8');
+  return sendJson(res, 200, { name: path.basename(resolved.absPath), size: st.size, content });
+}
+
+// ---------- Zero-Dependency Streaming ZIP (STORE + UTF-8 + CRC32) ----------
+async function collectZipEntries(relPaths) {
+  const MAX_FILES = 500;
+  const MAX_TOTAL_BYTES = 0xffffffff - 1024 * 1024; // stay safely under 4 GiB classic ZIP limit
+  const entries = [];
+  const usedNames = new Set();
+  let totalBytes = 0;
+
+  function uniqueEntryName(rawName) {
+    const clean = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!usedNames.has(clean)) {
+      usedNames.add(clean);
+      return clean;
+    }
+    const dir = path.posix.dirname(clean);
+    const base = path.posix.basename(clean);
+    const ext = path.posix.extname(base);
+    const stem = path.posix.basename(base, ext);
+    let i = 1;
+    while (true) {
+      const candidate = dir === '.' ? `${stem} (${i})${ext}` : `${dir}/${stem} (${i})${ext}`;
+      if (!usedNames.has(candidate)) {
+        usedNames.add(candidate);
+        return candidate;
+      }
+      i++;
+    }
+  }
+
+  async function walk(absPath, zipName) {
+    if (entries.length >= MAX_FILES) {
+      throw new Error('ZIP_LIMIT_FILES');
+    }
+    const st = await fsp.stat(absPath);
+    if (st.isDirectory()) {
+      const children = await fsp.readdir(absPath, { withFileTypes: true });
+      for (const ch of children) {
+        if (isHiddenName(ch.name)) continue;
+        const childFull = path.join(absPath, ch.name);
+        let realChild;
+        try {
+          realChild = await fsp.realpath(childFull);
+        } catch {
+          continue;
+        }
+        if (!isInsideRoot(realChild)) continue;
+        await walk(realChild, zipName ? `${zipName}/${ch.name}` : ch.name);
+      }
+      return;
+    }
+    if (!st.isFile()) return;
+    totalBytes += st.size;
+    if (totalBytes > MAX_TOTAL_BYTES) {
+      throw new Error('ZIP_LIMIT_SIZE');
+    }
+    entries.push({
+      absPath,
+      name: uniqueEntryName(zipName),
+      size: st.size,
+      mtime: st.mtime,
+    });
+  }
+
+  for (const rel of relPaths) {
+    const resolved = resolveSafePath(rel, { mustExist: true, verifyReal: true });
+    if (!resolved) continue;
+    const baseName = path.basename(resolved.absPath);
+    if (resolved.absPath === ROOT_REAL) {
+      await walk(ROOT_REAL, '');
+    } else {
+      await walk(resolved.absPath, baseName);
+    }
+  }
+
+  return entries;
+}
+
+async function streamZipResponse(req, res, entries, zipFilename) {
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': buildContentDisposition('attachment', zipFilename),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+  });
+
+  function writeChunk(buf) {
+    return new Promise((resolve, reject) => {
+      if (clientClosed) {
+        reject(new Error('CLIENT_CLOSED'));
+        return;
+      }
+      const ok = res.write(buf);
+      if (ok) resolve();
+      else res.once('drain', resolve);
+    });
+  }
+
+  const centralHeaders = [];
+  let offset = 0;
+
+  try {
+    for (const entry of entries) {
+      if (clientClosed) break;
+      const nameBuf = Buffer.from(entry.name, 'utf8');
+      const { dosTime, dosDate } = toDosDateTime(entry.mtime);
+      const localOffset = offset;
+
+      // Local file header (30 bytes + name)
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);      // version needed
+      localHeader.writeUInt16LE(0x0808, 6);  // bit 3 data descriptor + bit 11 UTF-8
+      localHeader.writeUInt16LE(0, 8);       // STORE (no compression)
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(0, 14);      // crc32 (in descriptor)
+      localHeader.writeUInt32LE(0, 18);      // compressed size
+      localHeader.writeUInt32LE(0, 22);      // uncompressed size
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);      // extra len
+
+      await writeChunk(localHeader);
+      await writeChunk(nameBuf);
+      offset += localHeader.length + nameBuf.length;
+
+      // Stream raw bytes while computing CRC32
+      let crc = 0xffffffff;
+      let bytesWritten = 0;
+      const stream = fs.createReadStream(entry.absPath);
+      for await (const chunk of stream) {
+        if (clientClosed) {
+          stream.destroy();
+          throw new Error('CLIENT_CLOSED');
+        }
+        crc = crc32Update(crc, chunk);
+        bytesWritten += chunk.length;
+        await writeChunk(chunk);
+      }
+      crc = (crc ^ 0xffffffff) >>> 0;
+      offset += bytesWritten;
+
+      // Data descriptor (16 bytes)
+      const desc = Buffer.alloc(16);
+      desc.writeUInt32LE(0x08074b50, 0);
+      desc.writeUInt32LE(crc, 4);
+      desc.writeUInt32LE(bytesWritten, 8);
+      desc.writeUInt32LE(bytesWritten, 12);
+      await writeChunk(desc);
+      offset += desc.length;
+
+      // Central directory header (46 bytes + name)
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);     // version made by
+      cd.writeUInt16LE(20, 6);     // version needed
+      cd.writeUInt16LE(0x0808, 8); // UTF-8 + data descriptor
+      cd.writeUInt16LE(0, 10);     // STORE
+      cd.writeUInt16LE(dosTime, 12);
+      cd.writeUInt16LE(dosDate, 14);
+      cd.writeUInt32LE(crc, 16);
+      cd.writeUInt32LE(bytesWritten, 20);
+      cd.writeUInt32LE(bytesWritten, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt16LE(0, 30);     // extra
+      cd.writeUInt16LE(0, 32);     // comment
+      cd.writeUInt16LE(0, 34);     // disk start
+      cd.writeUInt16LE(0, 36);     // internal attrs
+      cd.writeUInt32LE(0, 38);     // external attrs
+      cd.writeUInt32LE(localOffset, 42);
+      centralHeaders.push(cd, nameBuf);
+    }
+
+    if (clientClosed) return;
+
+    const cdStart = offset;
+    let cdSize = 0;
+    for (const part of centralHeaders) {
+      await writeChunk(part);
+      cdSize += part.length;
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdStart, 16);
+    eocd.writeUInt16LE(0, 20);
+    await writeChunk(eocd);
+    res.end();
+  } catch (err) {
+    if (err?.message !== 'CLIENT_CLOSED') {
+      res.destroy();
+    }
+  }
+}
+
+async function handleZipRequest(req, res, relPaths, suggestedName) {
+  if (!relPaths.length) {
+    return sendJson(res, 400, { error: 'No files or folders selected' });
+  }
+  let entries;
+  try {
+    entries = await collectZipEntries(relPaths);
+  } catch (err) {
+    if (err?.message === 'ZIP_LIMIT_FILES') {
+      return sendJson(res, 400, { error: 'Too many files for a single ZIP (max 500)' });
+    }
+    if (err?.message === 'ZIP_LIMIT_SIZE') {
+      return sendJson(res, 400, { error: 'Selection exceeds 4 GB ZIP limit. Download large videos individually.' });
+    }
+    return sendJson(res, 500, { error: 'Failed to prepare ZIP download' });
+  }
+  if (!entries.length) {
+    return sendJson(res, 404, { error: 'No files found to download' });
+  }
+  const safeZip = sanitizeName(suggestedName || 'PhoneDrop-files', 'PhoneDrop-files').replace(/\.zip$/i, '') + '.zip';
+  await streamZipResponse(req, res, entries, safeZip);
+}
+
+// ---------- Upload ----------
 async function handleUpload(req, res, urlObj) {
   if (!config.allowUpload) {
     return sendJson(res, 403, { error: 'Uploads are disabled in config.json' });
@@ -609,14 +991,12 @@ async function handleUpload(req, res, urlObj) {
     return sendJson(res, 413, { error: `File exceeds max upload limit (${config.maxUploadGB} GB)` });
   }
 
-  const safeName = sanitizeUploadFilename(rawFilename);
+  const safeName = sanitizeName(rawFilename, 'upload');
   const tempPath = path.join(resolvedDir.absPath, `.uploading-${crypto.randomBytes(8).toString('hex')}`);
   let writtenBytes = 0;
 
   try {
     const outStream = fs.createWriteStream(tempPath, { flags: 'wx' });
-
-    const { Transform } = require('node:stream');
     const limiter = new Transform({
       transform(chunk, _enc, cb) {
         writtenBytes += chunk.length;
@@ -632,6 +1012,7 @@ async function handleUpload(req, res, urlObj) {
 
     const finalPath = await getUniqueFilePath(resolvedDir.absPath, safeName);
     await fsp.rename(tempPath, finalPath);
+    scheduleBroadcast('upload');
 
     return sendJson(res, 201, {
       ok: true,
@@ -652,7 +1033,7 @@ async function handleUpload(req, res, urlObj) {
   }
 }
 
-async function readJsonBody(req, maxBytes = 16 * 1024) {
+async function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -718,17 +1099,24 @@ const server = http.createServer(async (req, res) => {
       const authed = isAuthenticated(req);
       const local = isLoopback(req);
       const lanUrls = getLanUrls();
+      const mdnsUrl = getMdnsUrl();
+      const disk = (authed || local) ? getDiskSpace() : null;
       return sendJson(res, 200, {
         authRequired: Boolean(config.pin),
         authenticated: authed,
         allowUpload: config.allowUpload,
+        allowRename: config.allowRename,
+        allowDelete: config.allowDelete,
         maxUploadGB: config.maxUploadGB,
         hasQr: Boolean(QRCode),
         isLocal: local,
+        canOpenFolder: local && process.platform === 'win32',
         folderName: path.basename(ROOT_REAL) || ROOT_REAL,
-        // Only reveal full Windows path when viewing from the host PC itself
         localPath: local ? ROOT_REAL : undefined,
+        diskFreeBytes: disk ? disk.freeBytes : undefined,
+        diskTotalBytes: disk ? disk.totalBytes : undefined,
         lanUrls: authed || local ? lanUrls : [],
+        mdnsUrl: authed || local ? mdnsUrl : undefined,
         primaryUrl: (authed || local) && lanUrls[0] ? lanUrls[0].url : undefined,
       });
     }
@@ -783,6 +1171,38 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { error: 'Authentication required' });
     }
 
+    // Live updates stream (SSE)
+    if (pathname === '/api/events' && req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(`event: connected\ndata: {"ok":true}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    // Host PC convenience: open shared folder in Windows Explorer (loopback only)
+    if (pathname === '/api/open-folder' && req.method === 'POST') {
+      if (!isLoopback(req)) {
+        return sendJson(res, 403, { error: 'Only available on the host PC' });
+      }
+      if (req.headers['sec-fetch-site'] === 'cross-site') {
+        return sendJson(res, 403, { error: 'Cross-site request blocked' });
+      }
+      if (process.platform === 'win32') {
+        const child = spawn('explorer.exe', [ROOT_REAL], { detached: true, stdio: 'ignore' });
+        child.unref();
+        return sendJson(res, 200, { ok: true });
+      }
+      return sendJson(res, 400, { error: 'Only supported on Windows' });
+    }
+
     if (pathname === '/api/qr' && req.method === 'GET') {
       if (!QRCode) {
         return sendText(res, 404, 'QR generator unavailable');
@@ -790,6 +1210,8 @@ const server = http.createServer(async (req, res) => {
       const lanUrls = getLanUrls();
       const requested = urlObj.searchParams.get('url');
       const allowed = lanUrls.map((u) => u.url);
+      const mdns = getMdnsUrl();
+      if (mdns) allowed.push(mdns);
       const targetUrl = requested && allowed.includes(requested)
         ? requested
         : allowed[0] || `http://localhost:${config.port}`;
@@ -837,6 +1259,106 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // Create new subfolder
+    if (pathname === '/api/mkdir' && req.method === 'POST') {
+      if (!config.allowUpload) {
+        return sendJson(res, 403, { error: 'Creating folders is disabled in config.json' });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON body' });
+      }
+      const parent = resolveSafePath(String(body.dir || ''), { mustExist: true, verifyReal: true });
+      if (!parent) return sendJson(res, 400, { error: 'Invalid parent folder' });
+      const folderName = sanitizeName(body.name, 'New Folder');
+      const target = path.join(parent.absPath, folderName);
+      if (!isInsideRoot(target)) return sendJson(res, 400, { error: 'Invalid folder name' });
+      try {
+        await fsp.mkdir(target);
+        scheduleBroadcast('mkdir');
+        return sendJson(res, 201, { ok: true, name: folderName, path: toPosixRelative(target) });
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          return sendJson(res, 409, { error: 'A folder or file with that name already exists' });
+        }
+        return sendJson(res, 500, { error: 'Could not create folder' });
+      }
+    }
+
+    // Optional rename (off by default in config.json)
+    if (pathname === '/api/rename' && req.method === 'POST') {
+      if (!config.allowRename) {
+        return sendJson(res, 403, { error: 'Renaming is disabled in config.json' });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON body' });
+      }
+      const target = resolveSafePath(String(body.path || ''), { mustExist: true, verifyReal: true });
+      if (!target || target.absPath === ROOT_REAL) {
+        return sendJson(res, 400, { error: 'Invalid target' });
+      }
+      const newName = sanitizeName(body.newName, 'renamed');
+      const dest = path.join(path.dirname(target.absPath), newName);
+      if (!isInsideRoot(dest)) return sendJson(res, 400, { error: 'Invalid destination name' });
+      try {
+        await fsp.access(dest);
+        return sendJson(res, 409, { error: 'Name already exists' });
+      } catch {
+        // ok, does not exist
+      }
+      await fsp.rename(target.absPath, dest);
+      scheduleBroadcast('rename');
+      return sendJson(res, 200, { ok: true, name: newName, path: toPosixRelative(dest) });
+    }
+
+    // Optional delete (off by default in config.json)
+    if (pathname === '/api/delete' && req.method === 'POST') {
+      if (!config.allowDelete) {
+        return sendJson(res, 403, { error: 'Deleting is disabled in config.json' });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON body' });
+      }
+      const target = resolveSafePath(String(body.path || ''), { mustExist: true, verifyReal: true });
+      if (!target || target.absPath === ROOT_REAL) {
+        return sendJson(res, 400, { error: 'Invalid target' });
+      }
+      await fsp.rm(target.absPath, { recursive: true, force: true });
+      scheduleBroadcast('delete');
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Text preview
+    if (pathname.startsWith('/api/text/') && req.method === 'GET') {
+      return await serveTextPreview(req, res, pathname.slice('/api/text/'.length));
+    }
+
+    // Streaming ZIP downloads
+    if (pathname === '/api/zip' && req.method === 'GET') {
+      const pathsParam = urlObj.searchParams.getAll('path');
+      const nameParam = urlObj.searchParams.get('name') || 'PhoneDrop-selected';
+      return await handleZipRequest(req, res, pathsParam, nameParam);
+    }
+
+    if (pathname.startsWith('/download-zip/') && req.method === 'GET') {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(pathname.slice('/download-zip/'.length));
+      } catch {
+        return sendText(res, 400, 'Invalid URL encoding');
+      }
+      const base = decoded ? path.basename(decoded) : (path.basename(ROOT_REAL) || 'PhoneDrop');
+      return await handleZipRequest(req, res, [decoded], base);
+    }
+
     if (pathname.startsWith('/stream/') && (req.method === 'GET' || req.method === 'HEAD')) {
       return await serveMediaFile(req, res, pathname.slice('/stream/'.length), false);
     }
@@ -860,7 +1382,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Prevent slow large-video uploads/downloads from timing out
 server.requestTimeout = 0;
 server.headersTimeout = 60_000;
 server.keepAliveTimeout = 65_000;
@@ -876,12 +1397,14 @@ server.on('error', (err) => {
 });
 
 server.listen(config.port, '0.0.0.0', async () => {
+  startFolderWatcher();
   const lanUrls = getLanUrls();
+  const mdns = getMdnsUrl();
   const primary = lanUrls[0]?.url || `http://localhost:${config.port}`;
 
   console.log('');
   console.log('====================================================');
-  console.log('  PhoneDrop is running (100% local, zero database)');
+  console.log('  PhoneDrop v2 is running (100% local, zero DB)');
   console.log('====================================================');
   console.log(`  Shared folder : ${ROOT_REAL}`);
   console.log(`  On this PC    : http://localhost:${config.port}`);
@@ -892,11 +1415,16 @@ server.listen(config.port, '0.0.0.0', async () => {
   } else {
     console.log('  On iPhone     : Connect this PC to Wi-Fi and restart');
   }
+  if (mdns) {
+    console.log(`  Friendly link : ${mdns}`);
+  }
+  console.log(`  Live sync     : ON (auto-updates when files change)`);
   console.log(`  PIN lock      : ${config.pin ? 'ENABLED' : 'Off (edit config.json to enable)'}`);
   console.log(`  Uploads       : ${config.allowUpload ? 'Enabled' : 'Disabled'}`);
+  console.log(`  Rename/Delete : Rename=${config.allowRename ? 'ON' : 'off'}, Delete=${config.allowDelete ? 'ON' : 'off'}`);
   console.log('----------------------------------------------------');
   console.log('  Drop any videos/files into the shared folder above.');
-  console.log('  They appear instantly on your iPhone — no database!');
+  console.log('  They appear LIVE on your iPhone — zero database!');
   console.log('====================================================');
 
   if (QRCode && lanUrls.length > 0) {

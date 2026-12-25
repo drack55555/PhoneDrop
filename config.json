@@ -3,5 +3,7 @@
   "sharedDir": "./files",
   "pin": "",
   "allowUpload": true,
+  "allowRename": false,
+  "allowDelete": false,
   "maxUploadGB": 20
 }
