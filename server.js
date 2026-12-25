@@ -633,7 +633,7 @@ async function serveMediaFile(req, res, encodedRelPath, asDownload) {
 
   const filename = path.basename(resolved.absPath);
   const ext = path.extname(filename).toLowerCase();
-  const mime = asDownload && (ext === '.html' || ext === '.svg' || ext === '.js')
+  const mime = asDownload && (ext === '.html' || ext === '.svg' || ext === '.js' || ext === '.xml')
     ? 'application/octet-stream'
     : getMimeType(ext);
   const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
@@ -644,7 +644,7 @@ async function serveMediaFile(req, res, encodedRelPath, asDownload) {
     'Last-Modified': st.mtime.toUTCString(),
     'Cache-Control': 'private, max-age=0, must-revalidate',
     'X-Content-Type-Options': 'nosniff',
-    'Content-Type': asDownload ? 'application/octet-stream' : mime,
+    'Content-Type': mime,
     'Content-Disposition': buildContentDisposition(asDownload ? 'attachment' : 'inline', filename),
   };
 

@@ -150,7 +150,7 @@
       <!-- Breadcrumbs + Current Folder ZIP -->
       <div id="navRow" class="nav-row hidden">
         <nav id="breadcrumbs" class="breadcrumbs" aria-label="Folder path"></nav>
-        <a id="folderZipBtn" class="btn btn-sm" href="#" download>
+        <a id="folderZipBtn" class="btn btn-sm" href="#" target="_blank" rel="noopener" download>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           Download folder (.zip)
         </a>
@@ -233,7 +233,7 @@
 
       <div class="preview-footer">
         <button id="prevMediaBtn" class="btn" type="button">&larr; Prev</button>
-        <a id="previewDownloadBtn" class="btn btn-primary" href="#" download>
+        <a id="previewDownloadBtn" class="btn btn-primary" href="#" target="_blank" rel="noopener" download>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           Download
         </a>
@@ -311,6 +311,6 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=2.1"></script>
+  <script src="/app.js?v=2.2"></script>
 </body>
 </html>

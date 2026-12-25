@@ -334,7 +334,7 @@
               </div>
             </button>
             <div class="card-actions">
-              <a class="card-dl" href="${zipUrl}" download="${escapeHtml(item.name)}.zip">
+              <a class="card-dl" href="${zipUrl}" target="_blank" rel="noopener" download="${escapeHtml(item.name)}.zip">
                 ${ICONS.download}
                 <span>ZIP</span>
               </a>
@@ -372,7 +372,7 @@
             </div>
           </button>
           <div class="card-actions">
-            <a class="card-dl" href="${dlUrl}" download="${escapeHtml(item.name)}">
+            <a class="card-dl" href="${dlUrl}" target="_blank" rel="noopener" download="${escapeHtml(item.name)}">
               ${ICONS.download}
               <span>Download</span>
             </a>
@@ -897,6 +897,8 @@
     params.set('name', label);
     const a = document.createElement('a');
     a.href = `/api/zip?${params.toString()}`;
+    a.target = '_blank';
+    a.rel = 'noopener';
     a.download = `${label}.zip`;
     document.body.appendChild(a);
     a.click();
