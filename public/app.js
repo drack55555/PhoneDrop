@@ -47,6 +47,12 @@
     themeIconMoon: $('themeIconMoon'),
     refreshBtn: $('refreshBtn'),
     helpBtn: $('helpBtn'),
+    moreMenuBtn: $('moreMenuBtn'),
+    moreMenu: $('moreMenu'),
+    menuNewFolder: $('menuNewFolder'),
+    menuQr: $('menuQr'),
+    menuTheme: $('menuTheme'),
+    menuHelp: $('menuHelp'),
     searchInput: $('searchInput'),
     clearSearchBtn: $('clearSearchBtn'),
     selectModeBtn: $('selectModeBtn'),
@@ -426,9 +432,11 @@
     els.pinScreen.classList.add('hidden');
     els.uploadBtn.classList.toggle('hidden', !data.allowUpload);
     els.newFolderBtn.classList.toggle('hidden', !data.allowUpload);
+    els.menuNewFolder.classList.toggle('hidden', !data.allowUpload);
 
     const hasLan = Array.isArray(data.lanUrls) && data.lanUrls.length > 0;
     els.qrBtn.classList.toggle('hidden', !hasLan);
+    els.menuQr.classList.toggle('hidden', !hasLan);
 
     if (data.isLocal && data.localPath) {
       els.localPathText.textContent = data.localPath;
@@ -792,6 +800,36 @@
   els.bannerQrBtn.addEventListener('click', openQrModal);
   els.openFolderBtn.addEventListener('click', openHostFolder);
   els.helpBtn.addEventListener('click', () => els.helpModal.classList.remove('hidden'));
+
+  // Mobile "More" menu
+  function closeMoreMenu() {
+    els.moreMenu.classList.add('hidden');
+    els.moreMenuBtn.setAttribute('aria-expanded', 'false');
+  }
+  els.moreMenuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isHidden = els.moreMenu.classList.toggle('hidden');
+    els.moreMenuBtn.setAttribute('aria-expanded', String(!isHidden));
+  });
+  els.menuNewFolder.addEventListener('click', () => {
+    closeMoreMenu();
+    els.newFolderBtn.click();
+  });
+  els.menuQr.addEventListener('click', () => {
+    closeMoreMenu();
+    openQrModal();
+  });
+  els.menuTheme.addEventListener('click', () => {
+    closeMoreMenu();
+    els.themeBtn.click();
+  });
+  els.menuHelp.addEventListener('click', () => {
+    closeMoreMenu();
+    els.helpModal.classList.remove('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.more-wrap')) closeMoreMenu();
+  });
   els.copyPathBtn.addEventListener('click', () => {
     if (state.info?.localPath) copyText(state.info.localPath, 'Folder path copied!');
   });
