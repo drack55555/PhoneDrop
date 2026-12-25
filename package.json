@@ -1,0 +1,12 @@
+{
+  "name": "phonedrop",
+  "version": "1.0.0",
+  "description": "Local filesystem-backed file and video sharing server for iPhone",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  }
+}

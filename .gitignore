@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Your local shared files/videos (never commit personal media)
+files/*
+!files/.gitkeep
+
+# Temporary uploads & OS junk
+.uploading-*
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

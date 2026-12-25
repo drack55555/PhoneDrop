@@ -1,0 +1,7 @@
+{
+  "port": 3000,
+  "sharedDir": "./files",
+  "pin": "",
+  "allowUpload": true,
+  "maxUploadGB": 20
+}
