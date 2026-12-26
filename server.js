@@ -1076,7 +1076,7 @@ async function serveStatic(req, res, pathname) {
     const headers = {
       'Content-Type': ext === '.json' ? 'application/manifest+json; charset=utf-8' : getMimeType(ext),
       'Content-Length': data.length,
-      'Cache-Control': fileName === 'index.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': (fileName === 'index.html' || fileName === 'manifest.json') ? 'no-cache' : 'public, max-age=300',
       'X-Content-Type-Options': 'nosniff',
     };
     res.writeHead(200, headers);

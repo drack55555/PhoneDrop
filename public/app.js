@@ -62,6 +62,8 @@
     viewIconGrid: $('viewIconGrid'),
     pills: Array.from(document.querySelectorAll('.pill')),
     pillCounts: Array.from(document.querySelectorAll('.pill-count')),
+    standaloneNotice: $('standaloneNotice'),
+    dismissNoticeBtn: $('dismissNoticeBtn'),
     localBanner: $('localBanner'),
     localPathText: $('localPathText'),
     diskSpaceText: $('diskSpaceText'),
@@ -517,6 +519,7 @@
     els.previewDownloadBtn.href = dlUrl;
     els.previewDownloadBtn.setAttribute('download', item.name);
     els.previewOpenBtn.href = streamUrl;
+    els.previewOpenBtn.classList.toggle('hidden', isIosStandalone);
 
     const showSpeed = item.category === 'video' || item.category === 'audio';
     els.speedBar.classList.toggle('hidden', !showSpeed);
@@ -547,6 +550,7 @@
       video.controls = true;
       video.playsInline = true;
       video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
       video.preload = 'metadata';
       video.autoplay = true;
       video.playbackRate = state.playbackRate;
@@ -1125,6 +1129,15 @@
     els.dropOverlay.classList.add('hidden');
     handleUploads(e.dataTransfer.files);
   });
+
+  // Detect legacy iOS full-screen Home Screen icon (apple-mobile-web-app-capable)
+  const isIosStandalone = window.navigator.standalone === true;
+  if (isIosStandalone && els.standaloneNotice) {
+    els.standaloneNotice.classList.remove('hidden');
+    els.dismissNoticeBtn?.addEventListener('click', () => {
+      els.standaloneNotice.classList.add('hidden');
+    });
+  }
 
   // Init
   applyTheme();

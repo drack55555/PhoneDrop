@@ -410,6 +410,23 @@ code {
   padding-bottom: max(96px, env(safe-area-inset-bottom));
 }
 
+/* Legacy standalone Home Screen notice */
+.notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.12);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+.notice-text { flex: 1; min-width: 0; }
+
 /* Local PC Banner */
 .local-banner {
   display: flex;

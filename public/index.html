@@ -4,15 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta id="themeColorMeta" name="theme-color" content="#0b0f19" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="PhoneDrop" />
-  <link rel="manifest" href="/manifest.json" />
+  <link rel="manifest" href="/manifest.json?v=2.3" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>PhoneDrop — Local File &amp; Video Share</title>
-  <link rel="stylesheet" href="/styles.css?v=2.1" />
+  <link rel="stylesheet" href="/styles.css?v=2.3" />
 </head>
 <body>
   <!-- Optional PIN Lock Screen -->
@@ -131,6 +128,14 @@
     </header>
 
     <main class="main">
+      <!-- Old iOS standalone Home Screen icon notice -->
+      <div id="standaloneNotice" class="notice-banner hidden" role="note">
+        <div class="notice-text">
+          <strong>Update your Home Screen icon once:</strong> Delete this old icon and re-add PhoneDrop from <strong>Safari → Share → Add to Home Screen</strong> so downloads always keep Safari's Back &amp; Downloads buttons (no black screen trap).
+        </div>
+        <button id="dismissNoticeBtn" class="btn btn-sm" type="button">Got it</button>
+      </div>
+
       <!-- Local PC quick banner -->
       <div id="localBanner" class="local-banner hidden">
         <div class="local-banner-info">
@@ -311,6 +316,6 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/app.js?v=2.2"></script>
+  <script src="/app.js?v=2.3"></script>
 </body>
 </html>
